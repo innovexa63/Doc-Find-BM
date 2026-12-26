@@ -496,19 +496,6 @@
   <header class="topbar">
     <div>
       <h1>Business License PDF Editor</h1>
-      <div class="subtitle">
-        Template:
-        <span id="activeTemplateSubtitle">
-          {% if no_templates_assigned %}
-          No templates assigned
-          {% elif custom_template %}
-          {{ custom_template.country_name }} — {{ custom_template.original_filename }}
-          {% else %}
-          {{ countries[selected_country].label }} — Aesthetic Finishes.pdf
-          {% endif %}
-        </span>
-        (Exact original design preserved)
-      </div>
     </div>
     <div class="navbar-country">
       <label for="countrySelect">Country</label>
