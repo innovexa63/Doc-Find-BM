@@ -490,6 +490,7 @@
 
 <body style="visibility: hidden;" data-is-custom="{{ 'true' if custom_template else 'false' }}"
   data-no-templates="{{ 'true' if no_templates_assigned else 'false' }}" data-selected-country="{{ selected_country }}"
+  data-generate-mode="{{ 'true' if generate_mode else 'false' }}"
   data-country-label="{{ custom_template.country_name if custom_template else 'Business' }}"
   data-total-pages="{{ page_count }}" data-userid="{{ current_user.userid if current_user else '' }}">
   <header class="topbar">
@@ -729,9 +730,26 @@
       {% endif %}
       {% endif %}
 
+      {% if generate_mode %}
+      <div style="display:flex;align-items:stretch;gap:8px;">
+        <button type="button" class="btn-primary" id="generateBtn" style="flex:1;margin-top:0;">
+          Generate
+        </button>
+        <button type="button" class="btn-primary" id="downloadBtn" title="Download PDF" aria-label="Download PDF"
+          style="width:48px;min-width:48px;padding:0;margin-top:0;display:inline-flex;align-items:center;justify-content:center;background:#0f172a;">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+        </button>
+      </div>
+      {% else %}
       <button type="button" class="btn-primary" id="downloadBtn">
         Download PDF
       </button>
+      {% endif %}
       <div class="filename-hint" id="filenameHint">File name: Business License.pdf</div>
     </section>
 
@@ -756,6 +774,7 @@
     const bodyDataset = document.body.dataset;
     const IS_CUSTOM_TEMPLATE = bodyDataset.isCustom === "true";
     const NO_TEMPLATES_ASSIGNED = bodyDataset.noTemplates === "true";
+    const GENERATE_MODE = bodyDataset.generateMode === "true";
     const SELECTED_COUNTRY = bodyDataset.selectedCountry || "dubai";
     const CUSTOM_COUNTRY_LABEL = bodyDataset.countryLabel || "Business";
     const TOTAL_PAGES = parseInt(bodyDataset.totalPages || "3", 10) || 3;
@@ -773,11 +792,13 @@
       previewImage: document.getElementById("previewImage"),
       previewStatus: document.getElementById("previewStatus"),
       filenameHint: document.getElementById("filenameHint"),
+      generateBtn: document.getElementById("generateBtn"),
       downloadBtn: document.getElementById("downloadBtn"),
     };
 
     let currentPage = 0;
     let previewTimer = null;
+    let hasGeneratedOnce = true;
     let moreSaveTimer = null;
     let currentBlobUrl = null;
     let activeController = null;
@@ -891,6 +912,7 @@
         if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
         currentBlobUrl = url;
         els.previewImage.src = url;
+        els.previewImage.style.display = "";
         lastPreviewKey = key;
         els.previewStatus.textContent = `Page ${currentPage + 1} of ${TOTAL_PAGES} • Synced`;
       } catch (err) {
@@ -909,6 +931,14 @@
 
     function schedulePreview() {
       updateFilenameHint();
+      if (GENERATE_MODE) {
+        if (els.previewStatus) {
+          els.previewStatus.textContent = hasGeneratedOnce
+            ? 'Changes pending • Click "Generate"'
+            : 'Click "Generate" to preview';
+        }
+        return;
+      }
       clearTimeout(previewTimer);
       previewTimer = setTimeout(refreshPreview, PREVIEW_DEBOUNCE_MS);
     }
@@ -932,7 +962,11 @@
         if (which === "all" || which === "manager") {
           els.managerName.value = data.manager_name;
         }
-        refreshPreview();
+        if (GENERATE_MODE) {
+          schedulePreview();
+        } else {
+          refreshPreview();
+        }
       } finally {
         randBusy = false;
       }
@@ -940,7 +974,12 @@
 
     async function downloadPdf() {
       els.downloadBtn.disabled = true;
-      els.downloadBtn.textContent = "Generating PDF...";
+      const origDownloadHtml = els.downloadBtn.innerHTML;
+      if (GENERATE_MODE) {
+        els.downloadBtn.style.opacity = "0.65";
+      } else {
+        els.downloadBtn.textContent = "Generating PDF...";
+      }
       try {
         const res = await fetch("/api/download", {
           method: "POST",
@@ -968,7 +1007,12 @@
         els.previewStatus.textContent = "Download failed";
       } finally {
         els.downloadBtn.disabled = false;
-        els.downloadBtn.textContent = "Download PDF";
+        if (GENERATE_MODE) {
+          els.downloadBtn.style.opacity = "";
+          els.downloadBtn.innerHTML = origDownloadHtml;
+        } else {
+          els.downloadBtn.textContent = "Download PDF";
+        }
       }
     }
 
@@ -1114,7 +1158,9 @@
         btn.classList.add("active");
         currentPage = parseInt(btn.dataset.page, 10);
         clearTimeout(previewTimer);
-        refreshPreview(true);
+        if (hasGeneratedOnce) {
+          refreshPreview(true);
+        }
       });
     });
 
@@ -1122,6 +1168,20 @@
       const target = els.countrySelect.value;
       window.location.href = "/?country=" + encodeURIComponent(target);
     });
+
+    if (els.generateBtn) {
+      els.generateBtn.addEventListener("click", async () => {
+        els.generateBtn.disabled = true;
+        els.generateBtn.textContent = "Generating...";
+        try {
+          hasGeneratedOnce = true;
+          await refreshPreview(true);
+        } finally {
+          els.generateBtn.disabled = false;
+          els.generateBtn.textContent = "Generate";
+        }
+      });
+    }
 
     els.downloadBtn.addEventListener("click", downloadPdf);
 

@@ -215,7 +215,8 @@
     <div class="success-box">
       <h2>Account Created Successfully!</h2>
       <p style="margin:0 0 8px;font-size:12px;color:#065f46;line-height:1.45;">
-        Please save your <strong>Activation Key</strong> now. You will need both your Username and Activation Key to sign in.
+        Please save your <strong>Activation Key</strong> now. You will need both your Username and Activation Key to
+        sign in.
       </p>
       <div class="cred-row">
         <span>Username: <code id="regUser">{{ created.userid }}</code></span>
@@ -227,7 +228,8 @@
       </div>
       {% if created.trial_started %}
       <p style="margin:10px 0 0;font-size:12px;color:#065f46;">
-        Free trial ({{ created.trial_label }}) is now active until <strong>{{ created.trial_expires_at | datetime_fmt }}</strong>.
+        Free trial ({{ created.trial_label }}) is now active until <strong>{{ created.trial_expires_at | datetime_fmt
+          }}</strong>.
       </p>
       {% endif %}
     </div>
@@ -236,7 +238,8 @@
     <form method="POST" action="{{ url_for('register') }}">
       <div class="field">
         <label for="name">Full Name</label>
-        <input type="text" id="name" name="name" value="{{ form_data.name }}" placeholder="e.g. John Doe" required autofocus />
+        <input type="text" id="name" name="name" value="{{ form_data.name }}" placeholder="e.g. John Doe" required
+          autofocus />
       </div>
 
       <div class="field">
@@ -247,12 +250,14 @@
 
       <div class="field">
         <label for="email">Email Address</label>
-        <input type="email" id="email" name="email" value="{{ form_data.email }}" placeholder="you@example.com" required />
+        <input type="email" id="email" name="email" value="{{ form_data.email }}" placeholder="you@example.com"
+          required />
       </div>
 
       <div class="field">
         <label for="phone">Phone Number</label>
-        <input type="tel" id="phone" name="phone" value="{{ form_data.phone }}" placeholder="e.g. +8801XXXXXXXXX" required />
+        <input type="tel" id="phone" name="phone" value="{{ form_data.phone }}" placeholder="e.g. +8801XXXXXXXXX"
+          required />
       </div>
 
       <button type="submit" class="btn-submit">Create Account &amp; Generate Key</button>

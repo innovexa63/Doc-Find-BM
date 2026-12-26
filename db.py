@@ -7,6 +7,7 @@ fallback only when DATABASE_URL is not set during local development.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -45,6 +46,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "payment_phone": "",
     "payment_methods": "bKash, Nagad, Rocket",
     "payment_instructions": "Send the exact plan amount to the payment number below and submit your Transaction ID (TXID) and sender phone number for verification.",
+    "generate_mode_enabled": "false",
     "payment_extra_details": "",
 }
 
@@ -292,6 +294,28 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS payment_methods (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    number_label TEXT NOT NULL DEFAULT 'Payment / Account Number',
+                    account_number TEXT NOT NULL DEFAULT '',
+                    currency TEXT NOT NULL DEFAULT '',
+                    exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1,
+                    instructions TEXT NOT NULL DEFAULT '',
+                    qr_image BYTEA,
+                    qr_mime TEXT NOT NULL DEFAULT '',
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    display_order INTEGER NOT NULL DEFAULT 1,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    updated_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            cur.execute("ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS number_label TEXT NOT NULL DEFAULT 'Payment / Account Number'")
+            cur.execute("ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT ''")
+            cur.execute("ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1")
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS recovery_rate_limits (
                     id SERIAL PRIMARY KEY,
                     rate_key TEXT NOT NULL,
@@ -501,6 +525,33 @@ def init_db() -> None:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS payment_methods (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    number_label TEXT NOT NULL DEFAULT 'Payment / Account Number',
+                    account_number TEXT NOT NULL DEFAULT '',
+                    currency TEXT NOT NULL DEFAULT '',
+                    exchange_rate REAL NOT NULL DEFAULT 1,
+                    instructions TEXT NOT NULL DEFAULT '',
+                    qr_image BLOB,
+                    qr_mime TEXT NOT NULL DEFAULT '',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    display_order INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            cur.execute("PRAGMA table_info(payment_methods)")
+            pm_cols = {r[1] for r in cur.fetchall()}
+            if "number_label" not in pm_cols:
+                cur.execute("ALTER TABLE payment_methods ADD COLUMN number_label TEXT NOT NULL DEFAULT 'Payment / Account Number'")
+            if "currency" not in pm_cols:
+                cur.execute("ALTER TABLE payment_methods ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
+            if "exchange_rate" not in pm_cols:
+                cur.execute("ALTER TABLE payment_methods ADD COLUMN exchange_rate REAL NOT NULL DEFAULT 1")
 
         # Database-level guarantee that no two accounts share an activation key or username
         cur.execute(
@@ -2284,3 +2335,257 @@ def reject_payment_request(payment_id: int, admin_id: int, reason: str = "") -> 
             ),
             ((reason or "").strip()[:300], admin_id, now, payment_id),
         )
+
+
+def _normalize_payment_method_row(row: Any, *, include_qr: bool = False) -> dict[str, Any] | None:
+    d = _row_to_dict(row)
+    if not d:
+        return None
+    d["is_active"] = bool(d.get("is_active"))
+    d["display_order"] = int(d.get("display_order") or 1)
+    d["number_label"] = (d.get("number_label") or "Payment / Account Number").strip() or "Payment / Account Number"
+    d["currency"] = (d.get("currency") or "").strip().upper()
+    try:
+        rate = float(d.get("exchange_rate") or 1.0)
+        d["exchange_rate"] = rate if rate > 0 else 1.0
+    except (TypeError, ValueError):
+        d["exchange_rate"] = 1.0
+    if include_qr:
+        raw_qr = d.get("qr_image")
+        if raw_qr is not None:
+            d["qr_image"] = bytes(raw_qr)
+        d["has_qr"] = bool(d.get("qr_image"))
+    else:
+        d["has_qr"] = bool(d.pop("has_qr", False) or d.get("qr_mime"))
+        d.pop("qr_image", None)
+    return d
+
+
+def list_payment_methods(*, active_only: bool = False, include_qr: bool = False) -> list[dict[str, Any]]:
+    cols = (
+        "id, name, number_label, account_number, currency, exchange_rate, instructions, qr_image, qr_mime, is_active, display_order, created_at, updated_at"
+        if include_qr
+        else "id, name, number_label, account_number, currency, exchange_rate, instructions, (qr_image IS NOT NULL) AS has_qr, qr_mime, is_active, display_order, created_at, updated_at"
+    )
+    where = "WHERE is_active = ?" if active_only else ""
+    with _db_cursor() as (cur, pg):
+        if active_only:
+            cur.execute(
+                _normalize_sql(f"SELECT {cols} FROM payment_methods {where} ORDER BY display_order ASC, id ASC", pg),
+                (True if pg else 1,),
+            )
+        else:
+            cur.execute(f"SELECT {cols} FROM payment_methods ORDER BY display_order ASC, id ASC")
+        out = []
+        for r in cur.fetchall():
+            item = _normalize_payment_method_row(r, include_qr=include_qr)
+            if item:
+                out.append(item)
+        return out
+
+
+def get_payment_method_by_id(method_id: int, *, include_qr: bool = False) -> dict[str, Any] | None:
+    cols = (
+        "id, name, number_label, account_number, currency, exchange_rate, instructions, qr_image, qr_mime, is_active, display_order, created_at, updated_at"
+        if include_qr
+        else "id, name, number_label, account_number, currency, exchange_rate, instructions, (qr_image IS NOT NULL) AS has_qr, qr_mime, is_active, display_order, created_at, updated_at"
+    )
+    with _db_cursor() as (cur, pg):
+        cur.execute(
+            _normalize_sql(f"SELECT {cols} FROM payment_methods WHERE id = ?", pg),
+            (method_id,),
+        )
+        return _normalize_payment_method_row(cur.fetchone(), include_qr=include_qr)
+
+
+def create_payment_method(
+    *,
+    name: str,
+    account_number: str,
+    number_label: str = "Payment / Account Number",
+    currency: str = "",
+    exchange_rate: float = 1.0,
+    instructions: str = "",
+    qr_image: bytes | None = None,
+    qr_mime: str = "",
+    is_active: bool = True,
+    display_order: int = 1,
+) -> dict[str, Any]:
+    clean_name = (name or "").strip()[:80]
+    clean_label = (number_label or "Payment / Account Number").strip()[:80] or "Payment / Account Number"
+    clean_number = (account_number or "").strip()[:120]
+    clean_currency = (currency or "").strip().upper()[:12]
+    clean_instructions = (instructions or "").strip()[:1500]
+    if not clean_name:
+        raise ValueError("Payment method name is required.")
+    if not clean_number:
+        raise ValueError("Payment / Account number is required.")
+    try:
+        rate_val = float(exchange_rate) if exchange_rate not in (None, "") else 1.0
+    except (TypeError, ValueError):
+        raise ValueError("Exchange rate must be a valid number.")
+    if rate_val <= 0:
+        raise ValueError("Exchange rate must be greater than 0.")
+    order_val = max(1, min(999, int(display_order or 1)))
+    now = time.time()
+    qr_val = bytes(qr_image) if qr_image else None
+    mime_val = (qr_mime or "").strip()[:60] if qr_val else ""
+
+    with _db_cursor() as (cur, pg):
+        if pg:
+            cur.execute(
+                """
+                INSERT INTO payment_methods
+                    (name, number_label, account_number, currency, exchange_rate, instructions, qr_image, qr_mime, is_active, display_order, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, name, number_label, account_number, currency, exchange_rate, instructions, (qr_image IS NOT NULL) AS has_qr, qr_mime, is_active, display_order, created_at, updated_at
+                """,
+                (clean_name, clean_label, clean_number, clean_currency, rate_val, clean_instructions, qr_val, mime_val, bool(is_active), order_val, now, now),
+            )
+            return _normalize_payment_method_row(cur.fetchone(), include_qr=False)  # type: ignore[return-value]
+        cur.execute(
+            """
+            INSERT INTO payment_methods
+                (name, number_label, account_number, currency, exchange_rate, instructions, qr_image, qr_mime, is_active, display_order, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (clean_name, clean_label, clean_number, clean_currency, rate_val, clean_instructions, qr_val, mime_val, 1 if is_active else 0, order_val, now, now),
+        )
+        new_id = cur.lastrowid
+        cur.execute(
+            "SELECT id, name, number_label, account_number, currency, exchange_rate, instructions, (qr_image IS NOT NULL) AS has_qr, qr_mime, is_active, display_order, created_at, updated_at FROM payment_methods WHERE id = ?",
+            (new_id,),
+        )
+        return _normalize_payment_method_row(cur.fetchone(), include_qr=False)  # type: ignore[return-value]
+
+
+def update_payment_method(
+    method_id: int,
+    *,
+    name: str,
+    account_number: str,
+    number_label: str = "Payment / Account Number",
+    currency: str = "",
+    exchange_rate: float = 1.0,
+    instructions: str = "",
+    qr_image: bytes | None = None,
+    qr_mime: str = "",
+    remove_qr: bool = False,
+    is_active: bool = True,
+    display_order: int = 1,
+) -> dict[str, Any]:
+    existing = get_payment_method_by_id(method_id, include_qr=False)
+    if not existing:
+        raise ValueError("Payment method not found.")
+    clean_name = (name or "").strip()[:80]
+    clean_label = (number_label or "Payment / Account Number").strip()[:80] or "Payment / Account Number"
+    clean_number = (account_number or "").strip()[:120]
+    clean_currency = (currency or "").strip().upper()[:12]
+    clean_instructions = (instructions or "").strip()[:1500]
+    if not clean_name:
+        raise ValueError("Payment method name is required.")
+    if not clean_number:
+        raise ValueError("Payment / Account number is required.")
+    try:
+        rate_val = float(exchange_rate) if exchange_rate not in (None, "") else 1.0
+    except (TypeError, ValueError):
+        raise ValueError("Exchange rate must be a valid number.")
+    if rate_val <= 0:
+        raise ValueError("Exchange rate must be greater than 0.")
+    order_val = max(1, min(999, int(display_order or 1)))
+    now = time.time()
+
+    with _db_cursor() as (cur, pg):
+        active_val = bool(is_active) if pg else (1 if is_active else 0)
+        if qr_image:
+            cur.execute(
+                _normalize_sql(
+                    """
+                    UPDATE payment_methods
+                    SET name = ?, number_label = ?, account_number = ?, currency = ?, exchange_rate = ?,
+                        instructions = ?, qr_image = ?, qr_mime = ?,
+                        is_active = ?, display_order = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    pg,
+                ),
+                (clean_name, clean_label, clean_number, clean_currency, rate_val, clean_instructions, bytes(qr_image), (qr_mime or "").strip()[:60], active_val, order_val, now, method_id),
+            )
+        elif remove_qr:
+            cur.execute(
+                _normalize_sql(
+                    """
+                    UPDATE payment_methods
+                    SET name = ?, number_label = ?, account_number = ?, currency = ?, exchange_rate = ?,
+                        instructions = ?, qr_image = NULL, qr_mime = '',
+                        is_active = ?, display_order = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    pg,
+                ),
+                (clean_name, clean_label, clean_number, clean_currency, rate_val, clean_instructions, active_val, order_val, now, method_id),
+            )
+        else:
+            cur.execute(
+                _normalize_sql(
+                    """
+                    UPDATE payment_methods
+                    SET name = ?, number_label = ?, account_number = ?, currency = ?, exchange_rate = ?,
+                        instructions = ?, is_active = ?, display_order = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    pg,
+                ),
+                (clean_name, clean_label, clean_number, clean_currency, rate_val, clean_instructions, active_val, order_val, now, method_id),
+            )
+        cur.execute(
+            _normalize_sql(
+                "SELECT id, name, number_label, account_number, currency, exchange_rate, instructions, (qr_image IS NOT NULL) AS has_qr, qr_mime, is_active, display_order, created_at, updated_at FROM payment_methods WHERE id = ?",
+                pg,
+            ),
+            (method_id,),
+        )
+        result = _normalize_payment_method_row(cur.fetchone(), include_qr=False)  # type: ignore[return-value]
+    if qr_image or remove_qr:
+        _reclaim_sqlite_storage()
+    return result
+
+
+def _reclaim_sqlite_storage() -> None:
+    """Immediately reclaim freed DB file space on SQLite after deleting/replacing QR blobs."""
+    if is_postgres_configured():
+        return
+    try:
+        conn = sqlite3.connect(LOCAL_SQLITE_PATH, timeout=5.0)
+        try:
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
+    except Exception:
+        logging.exception("SQLite VACUUM failed after QR cleanup")
+
+
+def toggle_payment_method(method_id: int) -> bool:
+    existing = get_payment_method_by_id(method_id, include_qr=False)
+    if not existing:
+        raise ValueError("Payment method not found.")
+    new_state = not existing["is_active"]
+    now = time.time()
+    with _db_cursor() as (cur, pg):
+        cur.execute(
+            _normalize_sql(
+                "UPDATE payment_methods SET is_active = ?, updated_at = ? WHERE id = ?",
+                pg,
+            ),
+            ((new_state if pg else (1 if new_state else 0)), now, method_id),
+        )
+    return new_state
+
+
+def delete_payment_method(method_id: int) -> None:
+    with _db_cursor() as (cur, pg):
+        cur.execute(
+            _normalize_sql("DELETE FROM payment_methods WHERE id = ?", pg),
+            (method_id,),
+        )
+    _reclaim_sqlite_storage()
